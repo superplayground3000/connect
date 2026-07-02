@@ -214,6 +214,51 @@ bind: false
 		require.Error(t, err)
 	})
 
+	t.Run("fetch_batch_size default", func(t *testing.T) {
+		inputConfig := `
+urls: [ url1 ]
+subject: testsubject
+`
+
+		conf, err := spec.ParseYAML(inputConfig, env)
+		require.NoError(t, err)
+
+		e, err := newJetStreamReaderFromConfig(conf, service.MockResources())
+		require.NoError(t, err)
+
+		assert.Equal(t, defaultPullFetchBatchSize, e.fetchBatchSize)
+	})
+
+	t.Run("fetch_batch_size custom", func(t *testing.T) {
+		inputConfig := `
+urls: [ url1 ]
+subject: testsubject
+fetch_batch_size: 50
+`
+
+		conf, err := spec.ParseYAML(inputConfig, env)
+		require.NoError(t, err)
+
+		e, err := newJetStreamReaderFromConfig(conf, service.MockResources())
+		require.NoError(t, err)
+
+		assert.Equal(t, 50, e.fetchBatchSize)
+	})
+
+	t.Run("fetch_batch_size below minimum", func(t *testing.T) {
+		inputConfig := `
+urls: [ url1 ]
+subject: testsubject
+fetch_batch_size: 0
+`
+
+		conf, err := spec.ParseYAML(inputConfig, env)
+		require.NoError(t, err)
+
+		_, err = newJetStreamReaderFromConfig(conf, service.MockResources())
+		require.ErrorContains(t, err, "fetch_batch_size must be at least 1")
+	})
+
 	t.Run("TLS handshake first empty", func(t *testing.T) {
 		inputConfig := `
 urls: [ url1, url2 ]
@@ -230,6 +275,42 @@ auth:
 		require.NoError(t, err)
 
 		assert.False(t, e.connDetails.tlsHandshakeFirst)
+	})
+}
+
+func TestInputJetStreamFetchBuffer(t *testing.T) {
+	newMsg := func(subj string) *nats.Msg { return &nats.Msg{Subject: subj} }
+
+	t.Run("drains buffered messages in order", func(t *testing.T) {
+		// A non-nil subscription simulates a live connection.
+		j := &jetStreamReader{natsSub: &nats.Subscription{}}
+		require.True(t, j.bufferMsgs([]*nats.Msg{newMsg("a"), newMsg("b")}))
+
+		got := j.nextBufferedMsg()
+		require.NotNil(t, got)
+		assert.Equal(t, "a", got.Subject)
+
+		got = j.nextBufferedMsg()
+		require.NotNil(t, got)
+		assert.Equal(t, "b", got.Subject)
+
+		assert.Nil(t, j.nextBufferedMsg())
+	})
+
+	t.Run("disconnect drops buffered messages", func(t *testing.T) {
+		// natsSub left nil so disconnect skips the network teardown and we only
+		// exercise the buffer clearing.
+		j := &jetStreamReader{fetchBuffer: []*nats.Msg{newMsg("a")}}
+		j.disconnect()
+		assert.Nil(t, j.nextBufferedMsg())
+	})
+
+	t.Run("bufferMsgs drops batch when subscription is gone", func(t *testing.T) {
+		// A nil subscription simulates a concurrent disconnect completing while
+		// a fetch was in flight. The batch must be discarded, not resurrected.
+		j := &jetStreamReader{}
+		assert.False(t, j.bufferMsgs([]*nats.Msg{newMsg("a")}))
+		assert.Nil(t, j.nextBufferedMsg())
 	})
 }
 

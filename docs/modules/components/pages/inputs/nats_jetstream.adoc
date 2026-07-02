@@ -69,6 +69,7 @@ input:
     deliver: all
     ack_wait: 30s
     max_ack_pending: 1024
+    fetch_batch_size: 10
     tls:
       enabled: false
       skip_cert_verify: false
@@ -299,6 +300,15 @@ The maximum number of outstanding acks to be allowed before consuming is halted.
 *Type*: `int`
 
 *Default*: `1024`
+
+=== `fetch_batch_size`
+
+The maximum number of messages to pull in a single fetch when consuming from a pull consumer (configured via `durable`). Larger batches amortise the network round trip and reduce latency on high-latency or cross-region connections, but every message in a batch shares a single `ack_wait` deadline that starts when the batch is fetched, so setting this too high risks redelivery of the tail of a batch when downstream processing is slow. Tune this against the consumer's `ack_wait` and your downstream throughput. Has no effect on push consumers.
+
+
+*Type*: `int`
+
+*Default*: `10`
 
 === `tls`
 
