@@ -102,6 +102,10 @@ xref:configuration:interpolation.adoc#bloblang-queries[function interpolation].
 			Description("The maximum number of outstanding acks to be allowed before consuming is halted.").
 			Advanced().
 			Default(1024)).
+		Field(service.NewIntField("fetch_batch_size").
+			Description("The maximum number of messages to pull in a single fetch when consuming from a pull consumer (configured via `durable`). Larger batches amortise the network round trip and reduce latency on high-latency or cross-region connections, but every message in a batch shares a single `ack_wait` deadline that starts when the batch is fetched, so setting this too high risks redelivery of the tail of a batch when downstream processing is slow. Tune this against the consumer's `ack_wait` and your downstream throughput. Has no effect on push consumers.").
+			Advanced().
+			Default(defaultPullFetchBatchSize)).
 		Fields(connectionTailFields()...).
 		Field(inputTracingDocs())
 }
@@ -120,24 +124,32 @@ func init() {
 
 //------------------------------------------------------------------------------
 
+// defaultPullFetchBatchSize is the default number of messages requested per
+// pull Fetch call. Fetching a batch instead of one message at a time amortises
+// the network round trip, which matters most for high-latency cross-region
+// connections. Buffered messages are drained by successive Read calls.
+const defaultPullFetchBatchSize = 10
+
 type jetStreamReader struct {
-	connDetails   connectionDetails
-	deliverOpt    nats.SubOpt
-	subject       string
-	queue         string
-	stream        string
-	bind          bool
-	createStream  bool
-	pull          bool
-	durable       string
-	ackWait       time.Duration
-	maxAckPending int
+	connDetails    connectionDetails
+	deliverOpt     nats.SubOpt
+	subject        string
+	queue          string
+	stream         string
+	bind           bool
+	createStream   bool
+	pull           bool
+	durable        string
+	ackWait        time.Duration
+	maxAckPending  int
+	fetchBatchSize int
 
 	log *service.Logger
 
-	connMut  sync.Mutex
-	natsConn *nats.Conn
-	natsSub  *nats.Subscription
+	connMut     sync.Mutex
+	natsConn    *nats.Conn
+	natsSub     *nats.Subscription
+	fetchBuffer []*nats.Msg
 
 	shutSig *shutdown.Signaller
 }
@@ -227,6 +239,13 @@ func newJetStreamReaderFromConfig(conf *service.ParsedConfig, mgr *service.Resou
 
 	if j.maxAckPending, err = conf.FieldInt("max_ack_pending"); err != nil {
 		return nil, err
+	}
+
+	if j.fetchBatchSize, err = conf.FieldInt("fetch_batch_size"); err != nil {
+		return nil, err
+	}
+	if j.fetchBatchSize < 1 {
+		return nil, fmt.Errorf("fetch_batch_size must be at least 1, got %d", j.fetchBatchSize)
 	}
 	return &j, nil
 }
@@ -396,6 +415,37 @@ func (j *jetStreamReader) disconnect() {
 		j.natsConn.Close()
 		j.natsConn = nil
 	}
+	// Drop any buffered messages: they belong to the closed connection and can
+	// no longer be acked, so NATS will redeliver them on reconnect.
+	j.fetchBuffer = nil
+}
+
+// nextBufferedMsg pops the next pre-fetched message, or returns nil when the
+// buffer is empty. Access is guarded so it stays consistent with disconnect.
+func (j *jetStreamReader) nextBufferedMsg() *nats.Msg {
+	j.connMut.Lock()
+	defer j.connMut.Unlock()
+	if len(j.fetchBuffer) == 0 {
+		return nil
+	}
+	msg := j.fetchBuffer[0]
+	j.fetchBuffer = j.fetchBuffer[1:]
+	return msg
+}
+
+// bufferMsgs stores a freshly fetched batch to be drained by later Read calls.
+// It returns false if the subscription was torn down (e.g. a concurrent
+// disconnect) while the batch was in flight, in which case the batch is dropped
+// rather than resurrected onto a dead connection — JetStream redelivers the
+// unacked messages after ack_wait.
+func (j *jetStreamReader) bufferMsgs(msgs []*nats.Msg) bool {
+	j.connMut.Lock()
+	defer j.connMut.Unlock()
+	if j.natsSub == nil {
+		return false
+	}
+	j.fetchBuffer = append(j.fetchBuffer, msgs...)
+	return true
 }
 
 func (j *jetStreamReader) Read(ctx context.Context) (*service.Message, service.AckFunc, error) {
@@ -419,7 +469,12 @@ func (j *jetStreamReader) Read(ctx context.Context) (*service.Message, service.A
 	}
 
 	for {
-		msgs, err := natsSub.Fetch(1, nats.Context(ctx))
+		// Drain any previously fetched batch before hitting the network again.
+		if msg := j.nextBufferedMsg(); msg != nil {
+			return convertMessage(msg)
+		}
+
+		msgs, err := natsSub.Fetch(j.fetchBatchSize, nats.Context(ctx))
 		if err != nil {
 			if errors.Is(err, nats.ErrTimeout) || errors.Is(err, context.DeadlineExceeded) {
 				// NATS enforces its own context that might time out faster than the original context
@@ -439,7 +494,11 @@ func (j *jetStreamReader) Read(ctx context.Context) (*service.Message, service.A
 		if len(msgs) == 0 {
 			continue
 		}
-		return convertMessage(msgs[0])
+		if !j.bufferMsgs(msgs) {
+			// The subscription was torn down while fetching; report the
+			// disconnect instead of serving messages from a dead connection.
+			return nil, nil, service.ErrNotConnected
+		}
 	}
 }
 
